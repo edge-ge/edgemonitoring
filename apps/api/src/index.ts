@@ -34,13 +34,18 @@ import { seedDevAdmin } from "./seed.js";
 import { startDataRetention } from "./dataRetention.js";
 import { routeGuardPlugin } from "./plugins/routeGuard.js";
 import { rateLimiterPlugin } from "./plugins/rateLimiter.js";
+import { errorHandlerPlugin } from "./plugins/errorHandler.js";
 import { issueTicket, consumeTicket } from "./services/sseTickets.js";
 
 const env = getEnv();
-const app = Fastify({ logger: true });
+// trustProxy is a CIDR allow-list (never `true`, never a number): only
+// X-Forwarded-For entries appended by our own nginx are trusted, so a forged
+// client XFF cannot change req.ip. Empty string disables (XFF ignored).
+const app = Fastify({ logger: true, trustProxy: env.TRUST_PROXY_CIDRS || false });
 
 await app.register(cors, { origin: true });
 await app.register(sensible);
+await app.register(errorHandlerPlugin);
 
 // Security plugins — rate limiter first so 429 fires before auth check
 await app.register(rateLimiterPlugin);
@@ -1656,7 +1661,15 @@ app.post("/admin/servers/:id/install-agent", async (req, reply) => {
 
 // Agent: submit server report
 app.post("/agents/report", async (req) => {
+  // Authenticate BEFORE parsing the body so unauthenticated callers never get a
+  // 400 (and so malformed/unknown keys take the same path). A malformed key
+  // (null hash) still performs a lookup, with a hash that matches no server,
+  // to keep timing identical to the unknown-key case.
   const agentKeyHash = getAgentKeyHash(req);
+  const server = await prisma.server.findFirst({
+    where: { apiKeyHash: agentKeyHash ?? "invalid-agent-key-no-match" }
+  });
+  if (!server || agentKeyHash === null) throw app.httpErrors.unauthorized("invalid-agent-key");
 
   const body = z
     .object({
@@ -1664,9 +1677,6 @@ app.post("/agents/report", async (req) => {
       payload: z.unknown()
     })
     .parse(req.body);
-
-  const server = await prisma.server.findFirst({ where: { apiKeyHash: agentKeyHash } });
-  if (!server) throw app.httpErrors.unauthorized("invalid-agent-key");
 
   await prisma.server.update({
     where: { id: server.id },

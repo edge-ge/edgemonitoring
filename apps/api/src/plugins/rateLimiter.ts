@@ -10,17 +10,22 @@
  *
  * Security notes:
  *  - IP is read from req.ip, which Fastify resolves via the trustProxy
- *    setting. Ensure trustProxy is configured correctly in production so
- *    an attacker cannot spoof X-Forwarded-For to bypass per-IP limits.
- *  - For /agents/report the bucket key is derived from the SHA-256 hash of
- *    the X-Agent-Key header, falling back to IP only when the header is
- *    absent. This prevents NAT'd agents behind a shared IP from consuming
- *    each other's rate-limit quota. The plaintext key is NEVER stored in
- *    the bucket map — only the hex-encoded SHA-256 digest is kept.
- *    Key-derivation rule:
- *      bucket_key = "agentKey:" + SHA256(X-Agent-Key)  // if header present
- *      bucket_key = "ip:" + req.ip                      // fallback
- *  - The cleanup interval prevents unbounded memory growth from unique IPs.
+ *    setting (index.ts, env TRUST_PROXY_CIDRS: CIDR allow-list of our nginx,
+ *    docker range by default in production). It must be a CIDR list, never
+ *    `true` (and a bare number is "trust nothing" in this Fastify), so a
+ *    client-forged X-Forwarded-For cannot choose its own bucket. If
+ *    trustProxy were unset, req.ip would be the proxy's address for every
+ *    request and all per-IP limits would collapse into one global bucket.
+ *  - /agents/report uses a COMPOSITE limit; a request is rejected if EITHER
+ *    bucket is over its cap:
+ *      1. per-source-IP bucket ("/agents/report#ip", 1200/min), checked first
+ *         so a rotating-key flood is rejected before minting per-key buckets;
+ *      2. per-key bucket ("agentKey:" + SHA256(X-Agent-Key), 120/min; falls
+ *         back to "ip:" + req.ip when the header is absent), which keeps
+ *         NAT'd agents from consuming each other's quota.
+ *    The plaintext key is NEVER stored — only the hex SHA-256 digest.
+ *  - The cleanup interval prunes both bucket classes (entries older than 2x
+ *    the window) to prevent unbounded memory growth from unique IPs/keys.
  *  - 429 responses never include internal counters to avoid timing attacks.
  */
 
@@ -45,6 +50,13 @@ const LIMITS = {
   authStrict: { max: 10, windowMs: WINDOW_MS },  // login / setup
   agentReport: { max: 120, windowMs: WINDOW_MS }, // one report every ~30 s is normal
   default: { max: 100, windowMs: WINDOW_MS },
+  /**
+   * Per-source-IP ceiling for /agents/report, applied IN ADDITION to the
+   * per-key bucket. Legit agents report ~every 30 s (~2 req/min), so 1200/min
+   * allows ~600 agents behind one NAT (10 full per-key quotas) while still
+   * capping a rotating-key flood from one IP at 20 req/s.
+   */
+  agentReportIp: { max: 1200, windowMs: WINDOW_MS },
 } satisfies Record<string, LimitRule>;
 
 // ---------------------------------------------------------------------------
@@ -86,6 +98,8 @@ interface BucketEntry {
  * Keying on path (not just IP) keeps the per-route limit independent — an IP
  * hammering /auth/login cannot exhaust the agent-report allowance.
  */
+const AGENT_REPORT_IP_PATH = "/agents/report#ip";
+
 const buckets = new Map<string, Map<string, BucketEntry>>();
 
 /**
@@ -179,9 +193,26 @@ async function rateLimiterPluginImpl(app: FastifyInstance): Promise<void> {
       const path = stripQuery(url);
       const limit = getLimit(path);
 
-      // For the agent-report endpoint, key the bucket on the hashed agent key
-      // rather than IP so NAT'd agents don't compete for the same quota.
-      // All other routes continue to use IP-based bucketing.
+      // /agents/report is a composite limit: a per-source-IP bucket (checked
+      // first, so a rotating-key flood is rejected before it can mint per-key
+      // buckets) AND the hashed-key bucket that keeps NAT'd agents independent.
+      // Rejected if EITHER is exceeded. All other routes use IP buckets only.
+      if (path === "/agents/report") {
+        const ipLimit = LIMITS.agentReportIp;
+        const ipEntry = getEntry(AGENT_REPORT_IP_PATH, req.ip, ipLimit.windowMs);
+        ipEntry.count += 1;
+        if (ipEntry.count > ipLimit.max) {
+          reply
+            .header("X-RateLimit-Limit", String(ipLimit.max))
+            .header("X-RateLimit-Remaining", "0")
+            .header("X-RateLimit-Reset", String(Math.ceil((ipEntry.windowStart + ipLimit.windowMs) / 1000)))
+            .status(429)
+            .header("Retry-After", String(Math.ceil(ipLimit.windowMs / 1000)))
+            .send({ error: "too_many_requests", message: "Rate limit exceeded. Please try again later." });
+          return;
+        }
+      }
+
       const bucketId =
         path === "/agents/report" ? agentReportBucketKey(req) : req.ip;
 

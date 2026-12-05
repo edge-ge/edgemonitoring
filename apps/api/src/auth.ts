@@ -1,20 +1,16 @@
 import type { FastifyRequest } from "fastify";
-import { hashApiKey, safeEqual } from "./security.js";
+import { hashApiKey } from "./security.js";
 
-export function requireAdmin(req: FastifyRequest, adminApiKey: string): void {
-  const provided = req.headers["x-admin-key"];
-  if (typeof provided !== "string") {
-    throw new Error("missing-admin-key");
-  }
-  if (!safeEqual(provided, adminApiKey)) {
-    throw new Error("invalid-admin-key");
-  }
-}
-
-export function getAgentKeyHash(req: FastifyRequest): string {
+/**
+ * Returns the SHA-256 hash of the X-Agent-Key header, or null when the header
+ * is missing / malformed. Never throws: the caller must treat null exactly like
+ * an unknown key (same 401, same body, same DB lookup) so a malformed key is
+ * indistinguishable from an unknown one by status, body or timing.
+ */
+export function getAgentKeyHash(req: FastifyRequest): string | null {
   const provided = req.headers["x-agent-key"];
   if (typeof provided !== "string" || provided.length < 10) {
-    throw new Error("missing-agent-key");
+    return null;
   }
   return hashApiKey(provided);
 }
