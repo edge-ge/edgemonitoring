@@ -29,6 +29,9 @@ import { brandingRoutes, ensureBrandingDir } from "./routes/branding.js";
 import { manifestRoutes } from "./routes/manifest.js";
 import { cleanExpiredSessions } from "./services/userAuth.js";
 import { startServerAlertScheduler } from "./serverAlertScheduler.js";
+import { runAlertBackfill } from "./services/alertBackfill.js";
+import { setBackfillState } from "./services/alertRecovery.js";
+import { incidentsRoutes } from "./routes/incidents.js";
 import { startSshPollScheduler } from "./services/sshPollScheduler.js";
 import { seedDevAdmin } from "./seed.js";
 import { startDataRetention } from "./dataRetention.js";
@@ -56,6 +59,7 @@ await app.register(authRoutes);
 await app.register(usersRoutes);
 await app.register(settingsRoutes);
 await app.register(serverAlertsRoutes);
+await app.register(incidentsRoutes);
 await app.register(profileRoutes);
 await app.register(passkeyRoutes);
 await app.register(sharedHostingServerRoutes);
@@ -2061,6 +2065,22 @@ app.delete("/admin/shared-hosting/:id/domains/:domainId", async (req) => {
 
   return { ok: true };
 });
+
+// ORDERING (hard requirement): the legacy-alert backfill must finish BEFORE any
+// scheduler can tick, otherwise the normal recovery path would email about
+// hundreds of ancient alerts. This is top-level await (sequential), and the
+// alert schedulers additionally refuse to tick until the gate leaves "pending".
+try {
+  await runAlertBackfill(prisma, env, {
+    info: (m) => app.log.info(m),
+    error: (m) => app.log.error(m)
+  });
+  setBackfillState("complete");
+} catch (err) {
+  // Keep monitoring up, but fail closed on mail: no recovery emails until restart.
+  app.log.error(`[alert-backfill] FAILED, recovery emails suppressed until restart: ${err instanceof Error ? err.message.slice(0, 200) : "unknown"}`);
+  setBackfillState("failed");
+}
 
 startUptimeScheduler(prisma, env);
 startDomainScheduler(prisma, env);

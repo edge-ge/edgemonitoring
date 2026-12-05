@@ -6,46 +6,105 @@ import { sendWebAppDownAlerts } from "./alerts.js";
 import { syncCyberPanel } from "./services/cyberpanelSync.js";
 import { evaluateCyberPanelAlerts } from "./services/cyberpanelAlertEvaluator.js";
 import { syncPleskDomains } from "./services/plesk.js";
+import {
+  openOrReopenWebAppIncident,
+  recordHealthyCycle,
+  recordNonHealthyCycle,
+  schedulersMayRun,
+  sendPendingRecoveryEmails
+} from "./services/alertRecovery.js";
 
 export function startUptimeScheduler(prisma: PrismaClient, env: Env): void {
   const intervalMs = env.CHECK_INTERVAL_SECONDS * 1000;
+  let running = false; // overlapping ticks would race the incident lifecycle
+  let warnedGate = false;
+
+  const handleApp = async (app: { id: string; name: string; url: string }): Promise<void> => {
+    const prev = await prisma.uptimeCheckResult.findFirst({
+      where: { webAppId: app.id },
+      orderBy: { checkedAt: "desc" },
+      select: { ok: true }
+    });
+
+    const result = await checkUrl(app.url, env.CHECK_TIMEOUT_MS);
+    await prisma.uptimeCheckResult.create({
+      data: {
+        webAppId: app.id,
+        ok: result.ok,
+        httpStatus: result.httpStatus,
+        responseTimeMs: result.responseTimeMs,
+        error: result.error
+      }
+    });
+
+    // Incident lifecycle. A failed probe (non-2xx, timeout, DNS/TLS error) is
+    // result.ok === false: it is NEVER treated as healthy.
+    if (!result.ok) {
+      const opened = await openOrReopenWebAppIncident(prisma, {
+        webAppId: app.id,
+        httpStatus: result.httpStatus ?? null,
+        error: result.error ? String(result.error).slice(0, 500) : null,
+        reopenWindowMin: env.ALERT_REOPEN_WINDOW_MIN
+      });
+
+      if (opened.kind === "existing") {
+        await recordNonHealthyCycle(prisma, { kind: "webapp", id: opened.row.id });
+      } else if (opened.kind === "created" && prev?.ok === true) {
+        // Existing behaviour preserved exactly: the DOWN email fires only on an
+        // UP -> DOWN transition. "reopened" (flap within the window) is silent.
+        await sendWebAppDownAlerts(prisma, env, {
+          webAppId: app.id,
+          httpStatus: result.httpStatus ?? null,
+          error: result.error ?? null
+        });
+        await prisma.webAppIncident.update({
+          where: { id: opened.row.id },
+          data: { lastNotifiedAt: new Date(), notificationCount: 1 }
+        });
+      }
+      return;
+    }
+
+    // Healthy probe: advance the recovery streak of the open incident, if any.
+    const open = await prisma.webAppIncident.findFirst({
+      where: { webAppId: app.id, status: "open" },
+      orderBy: { triggeredAt: "asc" },
+      select: { id: true }
+    });
+    if (open) {
+      await recordHealthyCycle(prisma, env, { kind: "webapp", id: open.id }, env.ALERT_RECOVERY_CYCLES);
+    }
+  };
 
   const runOnce = async () => {
-    const webApps = (await prisma.webApp.findMany({ where: { enabled: true } })) as unknown as Array<{
-      id: string;
-      name: string;
-      url: string;
-    }>;
+    if (!schedulersMayRun()) {
+      if (!warnedGate) console.error("[uptime] tick skipped: startup backfill has not completed");
+      warnedGate = true;
+      return;
+    }
+    if (running) return;
+    running = true;
+    try {
+      const webApps = (await prisma.webApp.findMany({ where: { enabled: true } })) as unknown as Array<{
+        id: string;
+        name: string;
+        url: string;
+      }>;
 
-    await Promise.all(
-      webApps.map(async (app) => {
-        const prev = await prisma.uptimeCheckResult.findFirst({
-          where: { webAppId: app.id },
-          orderBy: { checkedAt: "desc" },
-          select: { ok: true }
-        });
-
-        const result = await checkUrl(app.url, env.CHECK_TIMEOUT_MS);
-        await prisma.uptimeCheckResult.create({
-          data: {
-            webAppId: app.id,
-            ok: result.ok,
-            httpStatus: result.httpStatus,
-            responseTimeMs: result.responseTimeMs,
-            error: result.error
+      await Promise.all(
+        webApps.map(async (app) => {
+          try {
+            await handleApp(app);
+          } catch (err) {
+            // One app must never take down the tick (or the loop).
+            console.error("[uptime] check failed", { webAppId: app.id, error: err instanceof Error ? err.message.slice(0, 200) : "unknown" });
           }
-        });
-
-        // Alert only on transition from UP -> DOWN
-        if (prev?.ok === true && result.ok === false) {
-          await sendWebAppDownAlerts(prisma, env, {
-            webAppId: app.id,
-            httpStatus: result.httpStatus ?? null,
-            error: result.error ?? null
-          });
-        }
-      })
-    );
+        })
+      );
+      await sendPendingRecoveryEmails(prisma, env, "webapp", new Date());
+    } finally {
+      running = false;
+    }
   };
 
   // fire immediately, then interval

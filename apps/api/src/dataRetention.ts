@@ -10,19 +10,24 @@
  *   DomainCheckResult   30 days  (checkedAt)
  *   ServerReport         7 days  (reportedAt)  ← shortened by user decision
  *   ServerMetricMinute  30 days  (minuteStart)
- *   ServerAlert         90 days  (resolvedAt, resolved records only)
+ *   ServerAlert         RESOLVED_ALERT_RETENTION_DAYS (default 90) (resolvedAt, status="resolved" only)
+ *   SharedHostingAlert  same window, same rule
+ *   WebAppIncident      same window, same rule
+ *
+ * pending / active / open rows are NEVER deleted, at any age.
  *
  * Schedule: runs once on startup, then every 6 hours.
  */
 
 import { PrismaClient } from "@prisma/client";
+import { getEnv } from "./env.js";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
 const BATCH_SIZE = 1_000;
 const RETENTION_7_DAYS_MS = 7 * 24 * 60 * 60 * 1_000;
 const RETENTION_30_DAYS_MS = 30 * 24 * 60 * 60 * 1_000;
-const RETENTION_90_DAYS_MS = 90 * 24 * 60 * 60 * 1_000;
+const DAY_MS = 24 * 60 * 60 * 1_000;
 const INTERVAL_MS = 6 * 60 * 60 * 1_000; // 6 hours
 
 // ─── Logger interface (Fastify-compatible subset) ────────────────────────────
@@ -46,6 +51,8 @@ export interface RetentionRunSummary {
     serverReport: number;
     serverMetricMinute: number;
     serverAlert: number;
+    sharedHostingAlert: number;
+    webAppIncident: number;
   };
   /** Result of the WAL checkpoint performed at the end of the run. */
   checkpoint: {
@@ -180,53 +187,75 @@ async function batchDeleteServerMetricMinutes(
 }
 
 /**
- * Removes resolved ServerAlert records older than 90 days.
- * Active alerts are never touched regardless of age.
+ * Minimal delegate surface shared by ServerAlert / SharedHostingAlert /
+ * WebAppIncident. Typed structurally so one audited code path serves all three.
  */
-async function batchDeleteResolvedAlerts(
-  prisma: PrismaClient,
-  cutoff: Date
+interface ResolvedRowDelegate {
+  count(args: { where: ResolvedWhere }): Promise<number>;
+  findMany(args: {
+    where: ResolvedWhere;
+    select: { id: true };
+    take: number;
+  }): Promise<{ id: string }[]>;
+  deleteMany(args: { where: { id: { in: string[] } } }): Promise<{ count: number }>;
+}
+
+interface ResolvedWhere {
+  status: "resolved";
+  resolvedAt: { lt: Date };
+}
+
+/**
+ * Counts, logs, then batch-deletes status="resolved" rows whose resolvedAt is
+ * older than `cutoff`. The WHERE clause is built here and nowhere else, so
+ * pending / active / open rows (and resolved rows with NULL resolvedAt, since
+ * `NULL < x` is never true) can never match. Returns rows deleted.
+ */
+async function purgeResolved(
+  label: string,
+  delegate: ResolvedRowDelegate,
+  cutoff: Date,
+  logger: RetentionLogger
 ): Promise<number> {
+  const where: ResolvedWhere = { status: "resolved", resolvedAt: { lt: cutoff } };
+
+  // Audit trail: log what WILL be purged before touching anything.
+  const pending = await delegate.count({ where });
+  logger.info(`data-retention: ${label} will purge`, {
+    rows: pending,
+    resolvedBefore: cutoff.toISOString(),
+  });
+  if (pending === 0) return 0;
+
   let total = 0;
-
   while (true) {
-    const rows = await prisma.serverAlert.findMany({
-      where: {
-        status: "resolved",
-        resolvedAt: { lt: cutoff },
-      },
-      select: { id: true },
-      take: BATCH_SIZE,
-    });
-
+    const rows = await delegate.findMany({ where, select: { id: true }, take: BATCH_SIZE });
     if (rows.length === 0) break;
-
-    const ids = rows.map((r) => r.id);
-    const { count } = await prisma.serverAlert.deleteMany({
-      where: { id: { in: ids } },
+    const { count } = await delegate.deleteMany({
+      where: { id: { in: rows.map((r) => r.id) } },
     });
-
     total += count;
   }
-
   return total;
 }
 
 // ─── Main retention run ───────────────────────────────────────────────────────
 
-async function runRetention(
+export async function runRetention(
   prisma: PrismaClient,
-  logger: RetentionLogger
+  logger: RetentionLogger,
+  resolvedAlertDays: number
 ): Promise<void> {
   const now = Date.now();
   const cutoff7 = new Date(now - RETENTION_7_DAYS_MS);
   const cutoff30 = new Date(now - RETENTION_30_DAYS_MS);
-  const cutoff90 = new Date(now - RETENTION_90_DAYS_MS);
+  const cutoffResolved = new Date(now - resolvedAlertDays * DAY_MS);
 
   logger.info("data-retention: starting cleanup run", {
     cutoff7days: cutoff7.toISOString(),
     cutoff30days: cutoff30.toISOString(),
-    cutoff90days: cutoff90.toISOString(),
+    resolvedAlertRetentionDays: resolvedAlertDays,
+    cutoffResolvedAlerts: cutoffResolved.toISOString(),
   });
 
   // Run tables sequentially — SQLite only supports one writer at a time.
@@ -238,6 +267,8 @@ async function runRetention(
   let reportDeleted = -1;
   let metricDeleted = -1;
   let alertDeleted = -1;
+  let sharedAlertDeleted = -1;
+  let incidentDeleted = -1;
 
   try {
     uptimeDeleted = await batchDeleteUptimeCheckResults(prisma, cutoff30);
@@ -285,14 +316,36 @@ async function runRetention(
   }
 
   try {
-    alertDeleted = await batchDeleteResolvedAlerts(prisma, cutoff90);
-    logger.info("data-retention: ServerAlert (resolved, 90d)", {
+    alertDeleted = await purgeResolved(
+      "ServerAlert (resolved)", prisma.serverAlert, cutoffResolved, logger
+    );
+    logger.info(`data-retention: ServerAlert (resolved, ${resolvedAlertDays}d)`, {
       deleted: alertDeleted,
     });
   } catch (err) {
-    logger.error("data-retention: failed to clean ServerAlert", {
-      error: String(err),
+    logger.error("data-retention: failed to clean ServerAlert", { error: String(err) });
+  }
+
+  try {
+    sharedAlertDeleted = await purgeResolved(
+      "SharedHostingAlert (resolved)", prisma.sharedHostingAlert, cutoffResolved, logger
+    );
+    logger.info(`data-retention: SharedHostingAlert (resolved, ${resolvedAlertDays}d)`, {
+      deleted: sharedAlertDeleted,
     });
+  } catch (err) {
+    logger.error("data-retention: failed to clean SharedHostingAlert", { error: String(err) });
+  }
+
+  try {
+    incidentDeleted = await purgeResolved(
+      "WebAppIncident (resolved)", prisma.webAppIncident, cutoffResolved, logger
+    );
+    logger.info(`data-retention: WebAppIncident (resolved, ${resolvedAlertDays}d)`, {
+      deleted: incidentDeleted,
+    });
+  } catch (err) {
+    logger.error("data-retention: failed to clean WebAppIncident", { error: String(err) });
   }
 
   // ── Incremental vacuum (reclaim free pages in small batches) ─────────────
@@ -359,6 +412,8 @@ async function runRetention(
       serverReport: reportDeleted,
       serverMetricMinute: metricDeleted,
       serverAlert: alertDeleted,
+      sharedHostingAlert: sharedAlertDeleted,
+      webAppIncident: incidentDeleted,
     },
     checkpoint: {
       ok: checkpointOk,
@@ -380,10 +435,15 @@ async function runRetention(
  */
 export function startDataRetention(
   prisma: PrismaClient,
-  logger: RetentionLogger
+  logger: RetentionLogger,
+  resolvedAlertDays: number = getEnv().RESOLVED_ALERT_RETENTION_DAYS
 ): void {
+  logger.info("data-retention: resolved-alert retention window", {
+    days: resolvedAlertDays,
+  });
+
   // Immediate first pass — do not await so the caller is not blocked.
-  runRetention(prisma, logger).catch((err) => {
+  runRetention(prisma, logger, resolvedAlertDays).catch((err) => {
     logger.error("data-retention: unhandled error in initial run", {
       error: String(err),
     });
@@ -391,7 +451,7 @@ export function startDataRetention(
 
   // Recurring pass every 6 hours.
   const timer = setInterval(() => {
-    runRetention(prisma, logger).catch((err) => {
+    runRetention(prisma, logger, resolvedAlertDays).catch((err) => {
       logger.error("data-retention: unhandled error in scheduled run", {
         error: String(err),
       });

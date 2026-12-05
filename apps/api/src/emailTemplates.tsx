@@ -572,6 +572,135 @@ export function SharedHostingAlertEmail({
   );
 }
 
+/* ── Service restored (recovery) ──────────────────────────────────── */
+
+/**
+ * Which condition cleared. One component handles every recovery surface so
+ * the layout, wording rules and escaping live in exactly one place.
+ */
+export type RecoveryKind =
+  | "server_offline"
+  | "server_cpu"
+  | "server_ram"
+  | "webapp_down";
+
+export interface ServiceRestoredEmailProps extends BrandingProps {
+  kind: RecoveryKind;
+  /** Server name, or web app name. */
+  name: string;
+  /** Web app URL. Only for webapp_down. */
+  url?: string;
+  /** Pre-formatted "58%" style strings (server_cpu / server_ram). */
+  threshold?: string;
+  valueAtTrigger?: string;
+  /** Original failure detail (web app). Untrusted remote text; escaped by React. */
+  httpStatus?: string;
+  error?: string;
+  /** Pre-formatted UTC timestamps and human-readable duration, e.g. "1h 12m". */
+  downSince: string;
+  restoredAt: string;
+  downtime: string;
+}
+
+interface RecoveryCopy {
+  subject: string;
+  headline: string;
+  subtitle: string;
+  condition: string;
+  target: string;
+}
+
+/** Strip control chars (incl. CR/LF) and cap length: values may come from remote hosts. */
+function clean(value: string, max = 200): string {
+  // eslint-disable-next-line no-control-regex
+  const v = value.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+  return v.length > max ? `${v.slice(0, max - 1)}…` : v;
+}
+
+export function recoveryCopy(p: Pick<ServiceRestoredEmailProps, "kind" | "name">): RecoveryCopy {
+  const name = clean(p.name, 120);
+  switch (p.kind) {
+    case "server_offline":
+      return {
+        subject: `RESOLVED: ${name} is back online`,
+        headline: `${name} is back online`,
+        subtitle: "The server is reporting again and the offline alert has cleared.",
+        condition: "Offline",
+        target: "Server",
+      };
+    case "server_cpu":
+      return {
+        subject: `RESOLVED: ${name} - CPU back to normal`,
+        headline: `${name} — CPU back to normal`,
+        subtitle: "CPU usage has dropped below the alert threshold.",
+        condition: "High CPU",
+        target: "Server",
+      };
+    case "server_ram":
+      return {
+        subject: `RESOLVED: ${name} - RAM back to normal`,
+        headline: `${name} — RAM back to normal`,
+        subtitle: "Memory usage has dropped below the alert threshold.",
+        condition: "High RAM",
+        target: "Server",
+      };
+    case "webapp_down":
+      return {
+        subject: `RESOLVED: ${name} is back UP`,
+        headline: `${name} is back UP`,
+        subtitle: "The endpoint is passing its health check again.",
+        condition: "HTTP check failing",
+        target: "Web App",
+      };
+  }
+}
+
+export function ServiceRestoredEmail(props: ServiceRestoredEmailProps) {
+  const { kind, brandingLogoUrl, platformName } = props;
+  const copy = recoveryCopy(props);
+  const name = clean(props.name, 120);
+
+  const rows: DetailRowItem[] = [{ label: copy.target, value: name }];
+  if (kind === "webapp_down" && props.url) {
+    rows.push({ label: "URL", value: clean(props.url, 300), mono: true });
+  }
+  rows.push({
+    label: "Cleared",
+    value: <StatusBadge text={copy.condition.toUpperCase()} color={C.emerald} />,
+  });
+  if ((kind === "server_cpu" || kind === "server_ram") && props.threshold && props.threshold !== "-") {
+    rows.push({ label: "Threshold", value: clean(props.threshold, 40), mono: true });
+  }
+  if ((kind === "server_cpu" || kind === "server_ram") && props.valueAtTrigger && props.valueAtTrigger !== "-") {
+    rows.push({ label: "Value at Trigger", value: clean(props.valueAtTrigger, 40), mono: true });
+  }
+  if (kind === "webapp_down") {
+    if (props.httpStatus && props.httpStatus !== "-") {
+      rows.push({ label: "Last HTTP Status", value: clean(props.httpStatus, 20), mono: true });
+    }
+    if (props.error && props.error !== "-") {
+      rows.push({ label: "Last Error", value: clean(props.error, 300), mono: true });
+    }
+  }
+  rows.push(
+    { label: "Down Since", value: props.downSince },
+    { label: "Restored At", value: props.restoredAt },
+    { label: "Total Downtime", value: props.downtime }
+  );
+
+  return (
+    <EmailShell
+      severity="success"
+      headline={copy.headline}
+      subtitle={copy.subtitle}
+      rows={rows}
+      footer="The issue has resolved on its own. No further action is required."
+      brandingLogoUrl={brandingLogoUrl}
+      platformName={platformName}
+    />
+  );
+}
+
 export interface TestNotificationEmailProps extends BrandingProps {}
 
 export function TestNotificationEmail({

@@ -336,6 +336,49 @@ export type AlertCountResponse = {
   };
 };
 
+export type IncidentSource = "server" | "webapp" | "hosting";
+export type IncidentResolvedReason = "auto_recovered" | "manual" | "auto_backfill";
+
+export type IncidentInfo = {
+  id: string;
+  source: IncidentSource;
+  targetId: string;
+  /** Server hostname, web app name or hosting server name. UNTRUSTED (remote-supplied). */
+  targetName: string;
+  /** "cpu" | "ram" | "offline" | "down" | "lscpd" | "lsws" | "mariadb" (kept open so new types never crash the UI) */
+  type: string;
+  status: "active" | "resolved";
+  triggeredAt: string;
+  resolvedAt: string | null;
+  durationMs: number;
+  /** null = legacy row resolved before reasons were recorded */
+  resolvedReason: IncidentResolvedReason | null;
+  resolvedByName: string | null;
+  thresholdValue: number | null;
+  actualValue: number | null;
+  httpStatus: number | null;
+  /** Web app only. UNTRUSTED (came from a remote host) - render as text only. */
+  error: string | null;
+  notificationCount: number;
+};
+
+export type IncidentsResponse = {
+  items: IncidentInfo[];
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+  };
+};
+
+export type IncidentsParams = {
+  status?: "active" | "resolved" | "all";
+  source?: IncidentSource;
+  page?: number;
+  limit?: number;
+};
+
 export type SslStatus = "valid" | "warning" | "critical" | "unknown";
 
 export type SharedHostingServerInfo = {
@@ -792,6 +835,35 @@ export const api = {
   },
   alertCount: () => apiGet<AlertCountResponse>(`/alerts/count`),
   resolveAlert: (alertId: string) => apiPost<{ ok: boolean }>(`/alerts/${encodeURIComponent(alertId)}/resolve`, {}),
+
+  // Unified incidents (server alerts + web app incidents + hosting alerts)
+  incidents: async (params?: IncidentsParams): Promise<IncidentsResponse> => {
+    if (import.meta.env.VITE_MOCK_INCIDENTS) {
+      // Dev-only mock; the dynamic import is dead-code-eliminated when the env var is unset.
+      const mock = await import("./incidentsMock");
+      return mock.mockIncidents(params ?? {}, String(import.meta.env.VITE_MOCK_INCIDENTS));
+    }
+    const searchParams = new URLSearchParams();
+    if (params?.status) searchParams.set("status", params.status);
+    if (params?.source) searchParams.set("source", params.source);
+    if (params?.page) searchParams.set("page", String(params.page));
+    if (params?.limit) searchParams.set("limit", String(params.limit));
+    const qs = searchParams.toString();
+    return apiGet<IncidentsResponse>(`/incidents${qs ? `?${qs}` : ""}`);
+  },
+  /** Manual resolve. Server alerts keep POST /alerts/:id/resolve; web app incidents use POST /incidents/:id/resolve. Hosting is not resolvable. */
+  resolveIncident: async (incident: { source: IncidentSource; id: string }): Promise<{ ok: boolean }> => {
+    if (incident.source === "hosting") throw new Error("Hosting incidents cannot be resolved manually");
+    if (import.meta.env.VITE_MOCK_INCIDENTS) {
+      const mock = await import("./incidentsMock");
+      return mock.mockResolve(incident.source, incident.id);
+    }
+    const path =
+      incident.source === "server"
+        ? `/alerts/${encodeURIComponent(incident.id)}/resolve`
+        : `/incidents/${encodeURIComponent(incident.id)}/resolve`;
+    return apiPost<{ ok: boolean }>(path, {});
+  },
 
   // Agent install / container registry credentials
   agentInstallSettings: () =>

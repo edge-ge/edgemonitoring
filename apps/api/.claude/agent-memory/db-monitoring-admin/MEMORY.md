@@ -1,0 +1,1 @@
+- [Resolved-alert retention](project_resolved_alert_retention.md) — env-configurable window, default 90, 3 tables
