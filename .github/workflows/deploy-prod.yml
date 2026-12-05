@@ -11,7 +11,9 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_PREFIX: ghcr.io/tornikedzidzishvili/edge-monitoring
+  # Org-owned namespace (repo moved to edge-ge). GHCR paths must be lowercase.
+  # The host-side image paths live in docker-compose.prod.yml and must match this.
+  IMAGE_PREFIX: ghcr.io/edge-ge/edge-monitoring
 
 jobs:
   ci:
@@ -149,8 +151,23 @@ jobs:
               fi
             fi
 
-            docker pull ghcr.io/tornikedzidzishvili/edge-monitoring-api:"$IMAGE_TAG"
-            docker pull ghcr.io/tornikedzidzishvili/edge-monitoring-web:"$IMAGE_TAG"
+            # One-time migration shim (GHCR namespace moved tornikedzidzishvili -> edge-ge):
+            # the previous release exists on this host only under the legacy name. Alias it
+            # to the new name so the auto-rollback below can start it without a pull
+            # (the legacy tag does not exist under edge-ge). Safe no-op once images exist
+            # under the new name; remove after the first successful post-migration deploy.
+            if [ -n "$PREV_TAG" ]; then
+              for svc in api web; do
+                OLD_REF="ghcr.io/tornikedzidzishvili/edge-monitoring-$svc:$PREV_TAG"
+                NEW_REF="ghcr.io/edge-ge/edge-monitoring-$svc:$PREV_TAG"
+                if docker image inspect "$OLD_REF" >/dev/null 2>&1 && ! docker image inspect "$NEW_REF" >/dev/null 2>&1; then
+                  docker tag "$OLD_REF" "$NEW_REF"
+                fi
+              done
+            fi
+
+            # Pull via compose so docker-compose.prod.yml is the single source of image names.
+            dc pull api web
 
             dc up -d --no-build
 
