@@ -134,35 +134,90 @@ When GitHub announces deprecation warnings for Node.js versions in Actions, bump
 
 ### Node.js
 
-Use the current LTS version (22.x). Specified in:
-- `engines` field in root `package.json`
+Runs on the Node 22 line. Specified in:
+- `engines` field in root `package.json` — **`>=22.19.0`**, not a bare `>=22`
+- `.nvmrc` (`22`) for local development
 - All `Dockerfile` files (`FROM node:22-alpine`)
 - CI workflow (`setup-node` step)
 
+**The floor is 22.19.0, not 22.0.0** — `undici@8.14.1` declares `engines.node >= 22.19.0`.
+Containers and CI satisfy this automatically (the Node 22 line is well past it), but a local
+machine pinned to an older 22.x will emit `EBADENGINE` on install. Use `.nvmrc`.
+
+Node 26 is now the active LTS line and Node 22 has moved toward maintenance. Migrating is a
+deliberate decision, not a routine bump — `@types/node` must move with it (see below).
+
 ### npm Dependencies
 
-Keep dependencies on their latest stable versions. Key packages and their minimum expected versions:
+Keep dependencies on their latest stable versions. Majors actually in use:
 
 **API (apps/api)**
-- `fastify` >= 5.x
-- `@prisma/client` + `prisma` >= 6.x
-- `nodemailer` >= 8.x (v6 is deprecated)
-- `undici` >= 8.x
-- `zod` >= 4.x
-- `@simplewebauthn/server` >= 13.x
+- `fastify` 5.x — `@fastify/cors` 11.x, `@fastify/multipart` 10.x, `@fastify/sensible` 6.x
+- `@prisma/client` + `prisma` 7.x (always pinned to the *same* version as each other)
+- `nodemailer` 10.x — **8.x and 9.x are permanently vulnerable**; everything `<=10.1.3` carries
+  HIGH advisories. nodemailer 10 ships its own TypeScript declarations, so `@types/nodemailer`
+  must NOT be reinstalled (it tops out at 8.x and would mistype every 9.x/10.x addition).
+- `undici` 8.x — raises the Node floor to 22.19.0 (see Node.js above)
+- `zod` 4.x
+- `@simplewebauthn/server` 13.x — **do not bump to 14 casually.** v14 removes the
+  `AuthenticatorTransportFuture` type used in `src/services/passkey.ts`, so it is a compile break.
+  It does *not* change the stored credential representation, so enrolled passkeys survive, but
+  server and browser packages must move in lockstep or passkey login breaks at runtime only.
 
 **Web (apps/web)**
-- `react` + `react-dom` 18.x (evaluate React 19 when ecosystem is ready)
-- `vite` >= 6.x
-- `tailwindcss` 3.x (evaluate Tailwind 4 when plugin ecosystem catches up)
-- `recharts` >= 2.x
-- `framer-motion` >= 12.x
+- `react` + `react-dom` 19.x (keep identical across apps/web and apps/api)
+- `vite` 8.x with `@vitejs/plugin-react` 6.x
+- `tailwindcss` 4.x with `@tailwindcss/vite` 4.x
+- `recharts` 3.x
+- `framer-motion` 12.x (13→15 renames the package to `motion`; treat as a migration)
 
 **Agent (apps/agent)**
-- `systeminformation` >= 5.x
-- `dockerode` >= 4.x
+- `systeminformation` 5.x — security-critical, this ships onto monitored customer servers
+- `dockerode` 5.x — **4.x is permanently vulnerable**; the advisory range `4.0.3 - 4.0.12` is
+  inclusive and there is no 4.0.13, so only 5.x clears it
 
-Run `npm outdated` periodically in each workspace and update.
+**`@types/node` tracks the Node runtime major — currently `^22`.** Do not "upgrade" it to a higher
+major than the runtime: it type-admits APIs that do not exist at runtime, so code typechecks and
+then crashes in production.
+
+**TypeScript stays on 5.x.** 7.0 is the native-port compiler; migrating is its own spike with no
+security driver, and its failure mode is the whole build.
+
+### Auditing
+
+Run from the repo root — per-workspace audit scoping does not isolate cleanly, because the
+lockfile is hoisted:
+
+```sh
+npm audit            # must report 0 vulnerabilities
+npm outdated
+```
+
+If `npm audit` or `npm outdated` returns odd metadata (for example a `latest` that is older than
+the installed version), suspect a corrupted npm cache before believing it. Root-owned files under
+`~/.npm/_cacache` cause silent `EACCES` and stale results; re-run with a clean cache
+(`npm_config_cache=$(mktemp -d) npm audit`) to confirm, and fix with
+`sudo chown -R "$USER" ~/.npm/_cacache`.
+
+### Transitive-vulnerability overrides
+
+Root `package.json` carries an `overrides` block for advisories in packages we do not depend on
+directly. Every entry is deliberately **within the same major** as what the parent declared, so
+nothing is force-downgraded across a breaking boundary. Two rules:
+
+- `fast-uri` is scoped under `@fastify/ajv-compiler` and `ajv` on purpose. A blanket override
+  would also hit `fast-json-stringify`, which legitimately requires `^4.0.0`, and break it.
+- `effect` overrides an *exact* pin from `@prisma/config`. Re-test the Prisma CLI
+  (`prisma generate`, `prisma validate`) after touching it.
+
+**`overrides` only take effect when npm builds the tree from scratch.** Editing them and running
+`npm install` over an existing `node_modules` silently does nothing. Apply with:
+
+```sh
+rm -rf node_modules apps/*/node_modules package-lock.json && npm install
+```
+
+Re-check each override when upgrading its parent — the goal is to delete entries, not accumulate them.
 
 ### Dockerfiles
 

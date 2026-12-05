@@ -15,6 +15,20 @@
     "format": "npm run format -ws"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.19.0"
+  },
+  "overrides": {
+    "@fastify/busboy": "^3.2.7",
+    "@grpc/grpc-js": "^1.14.7",
+    "protobufjs": "^7.6.6",
+    "@protobufjs/utf8": "^1.1.2",
+    "ws": "^8.23.1",
+    "effect": "^3.22.6",
+    "@fastify/ajv-compiler": {
+      "fast-uri": "^3.1.9"
+    },
+    "ajv": {
+      "fast-uri": "^3.1.9"
+    }
   }
 }
