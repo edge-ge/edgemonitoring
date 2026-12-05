@@ -18,7 +18,7 @@ REPO_URL="${REPO_URL:-https://github.com/tornikedzidzishvili/edgemonitoring.git}
 APP_DIR="${APP_DIR:-/opt/edge-monitoring}"
 SKIP_GIT="${SKIP_GIT:-0}"
 IMAGE_TAG="${IMAGE_TAG:-latest}"
-IMAGE_PREFIX="ghcr.io/tornikedzidzishvili/edge-monitoring"
+IMAGE_PREFIX="ghcr.io/edge-ge/edge-monitoring"
 
 dc() {
   IMAGE_TAG="$IMAGE_TAG" docker compose --project-directory "$APP_DIR" -f "$APP_DIR/docker-compose.prod.yml" "$@"

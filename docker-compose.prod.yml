@@ -11,7 +11,7 @@ x-logging: &default-logging
 
 services:
   api:
-    image: ghcr.io/tornikedzidzishvili/edge-monitoring-api:${IMAGE_TAG:-latest}
+    image: ghcr.io/edge-ge/edge-monitoring-api:${IMAGE_TAG:-latest}
     environment:
       - PORT=4000
       - DATABASE_URL=file:/data/edge-monitoring.db
@@ -40,7 +40,7 @@ services:
       start_period: 10s
 
   web:
-    image: ghcr.io/tornikedzidzishvili/edge-monitoring-web:${IMAGE_TAG:-latest}
+    image: ghcr.io/edge-ge/edge-monitoring-web:${IMAGE_TAG:-latest}
     restart: unless-stopped
     logging: *default-logging
     depends_on:
