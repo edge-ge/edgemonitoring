@@ -23,7 +23,7 @@ export async function profileRoutes(app: FastifyInstance) {
     });
 
     if (!user) {
-      throw new Error("User not found");
+      throw app.httpErrors.notFound("User not found");
     }
 
     return { user };
