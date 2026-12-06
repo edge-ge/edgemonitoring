@@ -87,6 +87,7 @@ model WebApp {
   server      Server?            @relation(fields: [serverId], references: [id])
   createdAt   DateTime           @default(now())
   checks      UptimeCheckResult[]
+  incidents   WebAppIncident[]
 }
 
 model UptimeCheckResult {
@@ -102,6 +103,41 @@ model UptimeCheckResult {
   @@index([webAppId, checkedAt])
   @@index([ok, checkedAt])
   @@index([checkedAt])
+}
+
+// An uptime outage of a WebApp as a first-class, resolvable incident (mirrors ServerAlert /
+// SharedHostingAlert). UptimeCheckResult stays the append-only probe log; this is the "currently
+// down" entity.
+//
+// INVARIANT: at most ONE open incident (status = "open") per webAppId at any time.
+// SQLite/Prisma cannot express a partial unique index, so the application MUST uphold it: open an
+// incident only inside a transaction that first re-reads the open row for that webAppId, and only
+// the single uptime scheduler writer may open incidents. See migration README for the contract.
+model WebAppIncident {
+  id                 String    @id @default(cuid())
+  webAppId           String
+  webApp             WebApp    @relation(fields: [webAppId], references: [id], onDelete: Cascade)
+  status             String    @default("open") // "open" | "resolved"
+  triggeredAt        DateTime  @default(now())
+  resolvedAt         DateTime?
+  // Allowed values: "auto_recovered" | "manual" | "auto_backfill". NULL = legacy/unknown.
+  resolvedReason     String?
+  resolvedById       String?
+  resolvedBy         User?     @relation(fields: [resolvedById], references: [id], onDelete: SetNull)
+  // Consecutive healthy probes while open (debounce); an unhealthy probe resets it to 0.
+  healthyStreak      Int       @default(0)
+  // Diagnostics captured from the probe that opened the incident.
+  httpStatus         Int?
+  error              String?
+  // Repeat DOWN notifications.
+  lastNotifiedAt     DateTime?
+  notificationCount  Int       @default(0)
+  // Idempotency stamp for the "service restored" email.
+  recoveryNotifiedAt DateTime?
+
+  @@index([webAppId, status])
+  @@index([status, triggeredAt])
+  @@index([status, resolvedAt])
 }
 
 model ServerReport {
@@ -135,6 +171,7 @@ model User {
   passkeys     Passkey[]
   alertRecipient AlertRecipient?
   resolvedAlerts ServerAlert[]
+  resolvedWebAppIncidents WebAppIncident[]
 }
 
 model Passkey {
@@ -280,6 +317,7 @@ model SharedHostingAlert {
 
   @@index([serverId, status])
   @@index([status, triggeredAt])
+  @@index([status, resolvedAt])
 }
 
 model SharedHosting {
@@ -426,6 +464,18 @@ model ServerAlert {
   lastNotifiedAt    DateTime?
   notificationCount Int       @default(0)
 
+  // Why the alert was resolved. Free-form String (not an enum) on purpose: SQLite + Prisma enum churn.
+  // Allowed values written by code: "auto_recovered" | "manual" | "auto_backfill".
+  // NULL on legacy rows (resolved before this column existed) - render as plain "Resolved".
+  resolvedReason     String?
+  // Consecutive healthy evaluation cycles seen while status = "active". Debounce counter for
+  // auto-resolve; any unhealthy cycle resets it to 0.
+  healthyStreak      Int       @default(0)
+  // Idempotency stamp: set once the "service restored" email for this incident was sent.
+  // Deliberately separate from lastNotifiedAt/notificationCount, which track repeat DOWN notifications.
+  recoveryNotifiedAt DateTime?
+
   @@index([serverId, status])
   @@index([status, triggeredAt])
+  @@index([status, resolvedAt])
 }

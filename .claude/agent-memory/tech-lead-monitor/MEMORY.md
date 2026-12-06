@@ -6,3 +6,5 @@
 - [Jira team-managed REST limits](feedback_jira_team_managed_rest_limits.md) — board column config is UI-only for team-managed projects; statuses can be created via REST but wiring into board layout cannot
 - [HARD RULE: Disk-full outages must be prevented](feedback_disk_full_must_not_recur.md) — user has flagged this twice; 30d DB retention is not enough, also need log rotation + VACUUM + disk alert
 - [HARD RULE: Never wipe servers/creds/settings](feedback_no_data_wipe.md) — api_data volume + .db + .env are sacred; never use `-v`/`--volumes` flags; backup .db before any DB op
+- [Prod migration state (P3009)](project_prod_migration_state.md) — prod has ZERO applied migrations; schema kept current by `db push` fallback; green deploy ≠ migration ran
+- [prisma/prisma.config.ts is load-bearing](project_prisma_config_duplicate.md) — looks like a stale duplicate, but production boots with it; never delete

@@ -5,7 +5,15 @@ import { decryptString } from "./cryptoBox.js";
 import { getEnv } from "./env.js";
 import nodemailer from "nodemailer";
 import { render } from "@react-email/render";
-import { WebAppDownEmail, ServerAlertEmail, TestNotificationEmail, SharedHostingAlertEmail } from "./emailTemplates.js";
+import {
+  WebAppDownEmail,
+  ServerAlertEmail,
+  TestNotificationEmail,
+  SharedHostingAlertEmail,
+  ServiceRestoredEmail,
+  recoveryCopy,
+  type ServiceRestoredEmailProps
+} from "./emailTemplates.js";
 
 type BrandingProps = { brandingLogoUrl?: string; platformName?: string };
 
@@ -474,4 +482,172 @@ export async function sendSharedHostingAlertNotification(
       }
     })
   );
+}
+
+/* ────────────────────────────────────────────────────────────────────────
+ * "Service restored" notifications — EMAIL ONLY (no SMS, by product decision).
+ *
+ * CALLER CONTRACT (the scheduler owns all of this; these functions are dumb):
+ *   1. Only call for an incident the operator was actually told about, i.e.
+ *      the caller has verified `lastNotifiedAt IS NOT NULL`.
+ *   2. Idempotency is the caller's job. The caller must already have won the
+ *      race with `updateMany({ where: { id, recoveryNotifiedAt: null },
+ *      data: { recoveryNotifiedAt: now } })` and seen `count === 1`.
+ *      These functions do NOT dedupe and WILL send on every call.
+ *   3. They never throw and never touch the database except to read
+ *      recipients/SMTP/branding. A failed send is logged (no secrets) and
+ *      reflected in the returned counts; it is NOT retried, so the caller
+ *      should not un-claim recoveryNotifiedAt on `failed > 0`.
+ *   4. `RECOVERY_EMAILS_ENABLED=false` makes every function a no-op.
+ * ──────────────────────────────────────────────────────────────────────── */
+
+export type RecoveryNotifyResult = {
+  /** Why nothing was attempted, if so. */
+  skipped?: "disabled" | "no_recipients" | "no_email_recipients" | "error";
+  /** Email recipients we tried. */
+  attempted: number;
+  /** sendEmail resolved. NOTE: sendEmail returns silently when no SMTP row exists, so this can over-count in that case. */
+  sent: number;
+  failed: number;
+};
+
+/** "45s" is shown as "under 1m"; 72m -> "1h 12m"; 26h5m -> "1d 2h 5m". Negative spans clamp to 0. */
+export function formatDowntime(triggeredAt: Date, resolvedAt: Date): string {
+  const ms = resolvedAt.getTime() - triggeredAt.getTime();
+  if (!Number.isFinite(ms) || ms < 60_000) return "under 1m";
+  const totalMin = Math.floor(ms / 60_000);
+  const d = Math.floor(totalMin / 1440);
+  const h = Math.floor((totalMin % 1440) / 60);
+  const m = totalMin % 60;
+  const parts: string[] = [];
+  if (d > 0) parts.push(`${d}d`);
+  if (h > 0) parts.push(`${h}h`);
+  if (m > 0 || parts.length === 0) parts.push(`${m}m`);
+  return parts.join(" ");
+}
+
+type RecoveryRenderInput = Omit<ServiceRestoredEmailProps, "downSince" | "restoredAt" | "downtime" | keyof BrandingProps> & {
+  triggeredAt: Date;
+  resolvedAt: Date;
+};
+
+/** Pure render step (also used by the preview script). Subject has control chars stripped. */
+export async function renderRecoveryEmail(
+  input: RecoveryRenderInput,
+  branding: BrandingProps
+): Promise<{ subject: string; html: string; text: string }> {
+  const { triggeredAt, resolvedAt, ...rest } = input;
+  const props: ServiceRestoredEmailProps = {
+    ...rest,
+    ...branding,
+    downSince: formatUtcMinute(triggeredAt),
+    restoredAt: formatUtcMinute(resolvedAt),
+    downtime: formatDowntime(triggeredAt, resolvedAt)
+  };
+  const html = await render(<ServiceRestoredEmail {...props} />);
+  const text = await render(<ServiceRestoredEmail {...props} />, { plainText: true });
+  // eslint-disable-next-line no-control-regex
+  const subject = recoveryCopy(props).subject.replace(/[\u0000-\u001f\u007f]+/g, " ");
+  return { subject, html, text };
+}
+
+async function dispatchRecoveryEmail(
+  prisma: PrismaClient,
+  env: Env,
+  logCtx: { kind: string; refId: string },
+  input: RecoveryRenderInput
+): Promise<RecoveryNotifyResult> {
+  const result: RecoveryNotifyResult = { attempted: 0, sent: 0, failed: 0 };
+  try {
+    if (!env.RECOVERY_EMAILS_ENABLED) return { ...result, skipped: "disabled" };
+
+    // Same recipient query as the three existing dispatchers.
+    const recipients = await prisma.alertRecipient.findMany({
+      where: { method: { not: "none" } },
+      include: { user: true }
+    });
+    if (recipients.length === 0) return { ...result, skipped: "no_recipients" };
+
+    const emailRecipients = recipients.filter((r) => (r.method === "email" || r.method === "both") && r.email);
+    if (emailRecipients.length === 0) return { ...result, skipped: "no_email_recipients" };
+
+    const branding = await loadBrandingProps(prisma);
+    const { subject, html, text } = await renderRecoveryEmail(input, branding);
+
+    result.attempted = emailRecipients.length;
+    await Promise.all(
+      emailRecipients.map(async (r) => {
+        try {
+          await sendEmail(prisma, env, r.email!, subject, text, html);
+          result.sent += 1;
+        } catch (err) {
+          result.failed += 1;
+          // Log class + short message only: never recipient address, SMTP creds or stack.
+          console.error("[recovery-email] send failed", {
+            kind: logCtx.kind,
+            refId: logCtx.refId,
+            error: err instanceof Error ? `${err.name}: ${err.message}`.slice(0, 200) : "unknown"
+          });
+        }
+      })
+    );
+    return result;
+  } catch (err) {
+    console.error("[recovery-email] dispatch failed", {
+      kind: logCtx.kind,
+      refId: logCtx.refId,
+      error: err instanceof Error ? `${err.name}: ${err.message}`.slice(0, 200) : "unknown"
+    });
+    return { ...result, skipped: "error" };
+  }
+}
+
+/** Server offline / CPU / RAM alert cleared. `alertId` is used for log correlation only. */
+export async function sendServerAlertRecoveryNotification(
+  prisma: PrismaClient,
+  env: Env,
+  params: {
+    alertId: string;
+    serverName: string;
+    alertType: "cpu" | "ram" | "offline";
+    triggeredAt: Date;
+    resolvedAt: Date;
+    thresholdValue: number | null;
+    actualValue: number | null;
+  }
+): Promise<RecoveryNotifyResult> {
+  const kind = params.alertType === "offline" ? "server_offline" : params.alertType === "cpu" ? "server_cpu" : "server_ram";
+  return dispatchRecoveryEmail(prisma, env, { kind, refId: params.alertId }, {
+    kind,
+    name: params.serverName,
+    threshold: params.thresholdValue === null ? "-" : `${params.thresholdValue}%`,
+    valueAtTrigger: params.actualValue === null ? "-" : `${params.actualValue}%`,
+    triggeredAt: params.triggeredAt,
+    resolvedAt: params.resolvedAt
+  });
+}
+
+/** Web-app uptime incident closed. `incidentId` is used for log correlation only. */
+export async function sendWebAppRecoveryNotification(
+  prisma: PrismaClient,
+  env: Env,
+  params: {
+    incidentId: string;
+    webAppName: string;
+    url: string;
+    triggeredAt: Date;
+    resolvedAt: Date;
+    httpStatus?: number | null;
+    error?: string | null;
+  }
+): Promise<RecoveryNotifyResult> {
+  return dispatchRecoveryEmail(prisma, env, { kind: "webapp_down", refId: params.incidentId }, {
+    kind: "webapp_down",
+    name: params.webAppName,
+    url: params.url,
+    httpStatus: params.httpStatus != null ? String(params.httpStatus) : "-",
+    error: params.error ?? "-",
+    triggeredAt: params.triggeredAt,
+    resolvedAt: params.resolvedAt
+  });
 }

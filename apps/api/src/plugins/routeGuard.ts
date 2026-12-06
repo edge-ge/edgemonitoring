@@ -77,6 +77,9 @@ function isAuthenticatedRoute(method: string, url: string): boolean {
   // Alerts endpoints (also have their own preHandler auth in route files)
   if (path === "/alerts" || path.startsWith("/alerts/")) return true;
 
+  // Unified incidents feed + /incidents/count + /incidents/:id/resolve (own preHandler auth too)
+  if (path === "/incidents" || path.startsWith("/incidents/")) return true;
+
   // Settings endpoints (also have their own preHandler auth in route files)
   if (path === "/settings" || path.startsWith("/settings/")) return true;
 

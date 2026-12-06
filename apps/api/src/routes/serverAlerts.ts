@@ -2,6 +2,8 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { prisma } from "../db.js";
 import { requireAdmin, requireAuth } from "../middleware/sessionAuth.js";
+import { getEnv } from "../env.js";
+import { resolveIncident } from "../services/alertRecovery.js";
 
 export async function serverAlertsRoutes(app: FastifyInstance) {
   // Get global server alert settings (admin only)
@@ -299,16 +301,17 @@ export async function serverAlertsRoutes(app: FastifyInstance) {
       return { ok: true, message: "already-resolved" };
     }
 
-    const userId = (req as any).userId as string;
-
-    await prisma.serverAlert.update({
-      where: { id: alert.id },
-      data: {
-        status: "resolved",
-        resolvedAt: new Date(),
-        resolvedById: userId
-      }
-    });
+    // Goes through the shared primitive (status-lock + reason). NOTE: req.user.id is
+    // what requireAuth populates; the old `(req as any).userId` was never set, so
+    // resolvedById was silently undefined. A manual clear never sends a "restored"
+    // email: it is not evidence that the service recovered.
+    const result = await resolveIncident(
+      prisma,
+      getEnv(),
+      { kind: "server", id: alert.id },
+      { reason: "manual", resolvedById: req.user?.id ?? null }
+    );
+    if (!result.transitioned) return { ok: true, message: "already-resolved" };
 
     return { ok: true };
   });
